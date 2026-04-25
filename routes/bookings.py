@@ -2,9 +2,84 @@ from flask import Blueprint, request, jsonify
 from flask_login import login_required, current_user
 from datetime import datetime, timedelta
 from app import db
-from models import User, PhotographerProfile, Availability, Booking, Review
+from models import User, PhotographerProfile, Availability, Booking, Review, Notification
 
 bookings_bp = Blueprint('bookings', __name__)
+
+def create_scheduled_tasks_for_booking(booking):
+    """为预约创建定时提醒任务"""
+    from models import ScheduledTask
+    
+    if not booking.booking_date or not booking.start_time:
+        return
+    
+    booking_datetime = datetime.combine(booking.booking_date, booking.start_time)
+    
+    reminder_24h = booking_datetime - timedelta(hours=24)
+    if reminder_24h > datetime.now():
+        task_24h = ScheduledTask(
+            task_type=ScheduledTask.TASK_TYPE_REMINDER_24H,
+            booking_id=booking.id,
+            user_id=booking.user_id,
+            photographer_id=booking.photographer_id,
+            scheduled_at=reminder_24h,
+            status=ScheduledTask.STATUS_PENDING
+        )
+        db.session.add(task_24h)
+    
+    reminder_2h = booking_datetime - timedelta(hours=2)
+    if reminder_2h > datetime.now():
+        task_2h = ScheduledTask(
+            task_type=ScheduledTask.TASK_TYPE_REMINDER_2H,
+            booking_id=booking.id,
+            user_id=booking.user_id,
+            photographer_id=booking.photographer_id,
+            scheduled_at=reminder_2h,
+            status=ScheduledTask.STATUS_PENDING
+        )
+        db.session.add(task_2h)
+    
+    if booking.end_time:
+        end_datetime = datetime.combine(booking.booking_date, booking.end_time)
+        auto_complete_time = end_datetime + timedelta(hours=12)
+        if auto_complete_time > datetime.now():
+            task_complete = ScheduledTask(
+                task_type=ScheduledTask.TASK_TYPE_AUTO_COMPLETE,
+                booking_id=booking.id,
+                user_id=booking.user_id,
+                photographer_id=booking.photographer_id,
+                scheduled_at=auto_complete_time,
+                status=ScheduledTask.STATUS_PENDING
+            )
+            db.session.add(task_complete)
+    
+    db.session.commit()
+
+def cancel_scheduled_tasks_for_booking(booking_id):
+    """取消预约的所有定时任务"""
+    from models import ScheduledTask
+    
+    tasks = ScheduledTask.query.filter_by(
+        booking_id=booking_id,
+        status=ScheduledTask.STATUS_PENDING
+    ).all()
+    
+    for task in tasks:
+        task.status = ScheduledTask.STATUS_CANCELLED
+    
+    db.session.commit()
+
+def create_booking_notification(user_id, notification_type, title, content, booking_id=None):
+    """创建预约相关通知"""
+    notif = Notification(
+        user_id=user_id,
+        notification_type=notification_type,
+        title=title,
+        content=content,
+        booking_id=booking_id,
+        status=Notification.STATUS_PENDING
+    )
+    db.session.add(notif)
 
 @bookings_bp.route('/', methods=['POST'])
 @login_required
@@ -202,6 +277,37 @@ def confirm_booking(booking_id):
         
         db.session.commit()
         
+        # Create scheduled tasks for reminders
+        create_scheduled_tasks_for_booking(booking)
+        
+        # Create notifications
+        user_profile = current_user.photographer_profile if current_user.photographer_profile else None
+        client = User.query.get(booking.user_id)
+        client_profile = client.user_profile if client else None
+        
+        booking_date_str = booking.booking_date.strftime('%Y-%m-%d') if booking.booking_date else ""
+        start_time_str = booking.start_time.strftime('%H:%M') if booking.start_time else ""
+        
+        # Notify client
+        create_booking_notification(
+            user_id=booking.user_id,
+            notification_type=Notification.TYPE_BOOKING,
+            title='预约已确认',
+            content=f'摄影师 {user_profile.real_name if user_profile else "摄影师"} 已确认您的预约。\n时间：{booking_date_str} {start_time_str}\n地点：{booking.location or "待定"}',
+            booking_id=booking.id
+        )
+        
+        # Notify photographer (already confirmed, just informational)
+        create_booking_notification(
+            user_id=booking.photographer_id,
+            notification_type=Notification.TYPE_BOOKING,
+            title='您已确认预约',
+            content=f'您已确认与 {client_profile.real_name if client_profile else "客户"} 的预约。\n时间：{booking_date_str} {start_time_str}\n地点：{booking.location or "待定"}',
+            booking_id=booking.id
+        )
+        
+        db.session.commit()
+        
         return jsonify({
             'message': 'Booking confirmed successfully',
             'booking': {
@@ -235,6 +341,46 @@ def cancel_booking(booking_id):
             availability = Availability.query.get(booking.availability_id)
             if availability:
                 availability.is_available = True
+        
+        db.session.commit()
+        
+        # Cancel scheduled tasks
+        cancel_scheduled_tasks_for_booking(booking.id)
+        
+        # Create notifications
+        canceller_name = None
+        other_party_id = None
+        
+        if current_user.id == booking.user_id:
+            # User cancelled
+            client = User.query.get(booking.user_id)
+            client_profile = client.user_profile if client else None
+            canceller_name = client_profile.real_name if client_profile else client.username
+            other_party_id = booking.photographer_id
+            
+            # Notify photographer
+            create_booking_notification(
+                user_id=booking.photographer_id,
+                notification_type=Notification.TYPE_BOOKING,
+                title='预约被取消',
+                content=f'客户 {canceller_name} 已取消预约。\n原预约时间：{booking.booking_date.strftime("%Y-%m-%d") if booking.booking_date else ""}',
+                booking_id=booking.id
+            )
+        else:
+            # Photographer cancelled
+            photog = User.query.get(booking.photographer_id)
+            photog_profile = photog.photographer_profile if photog else None
+            canceller_name = photog_profile.real_name if photog_profile else photog.username
+            other_party_id = booking.user_id
+            
+            # Notify user
+            create_booking_notification(
+                user_id=booking.user_id,
+                notification_type=Notification.TYPE_BOOKING,
+                title='预约被取消',
+                content=f'摄影师 {canceller_name} 已取消预约。\n原预约时间：{booking.booking_date.strftime("%Y-%m-%d") if booking.booking_date else ""}',
+                booking_id=booking.id
+            )
         
         db.session.commit()
         

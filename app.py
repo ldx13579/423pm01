@@ -58,6 +58,11 @@ def create_app(config_class=Config):
         ('routes.photographers', 'photographers_bp', '/api/photographers'),
         ('routes.bookings', 'bookings_bp', '/api/bookings'),
         ('routes.reviews', 'reviews_bp', '/api/reviews'),
+        ('routes.portfolio', 'portfolio_bp', '/api/portfolio'),
+        ('routes.contract', 'contract_bp', '/api/contract'),
+        ('routes.deposit', 'deposit_bp', '/api/deposit'),
+        ('routes.recommendation', 'recommendation_bp', '/api/recommendation'),
+        ('routes.notification', 'notification_bp', '/api/notification'),
     ]
     
     for module_name, blueprint_name, url_prefix in blueprints:
