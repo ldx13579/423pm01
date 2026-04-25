@@ -10,6 +10,348 @@ from models import (
 
 notification_bp = Blueprint('notification', __name__)
 
+import os
+import logging
+logger = logging.getLogger(__name__)
+
+# 小程序配置 - 从环境变量读取
+MINI_PROGRAM_CONFIG = {
+    'wechat': {
+        'app_id': os.environ.get('WECHAT_APP_ID', ''),
+        'app_secret': os.environ.get('WECHAT_APP_SECRET', ''),
+        'enabled': os.environ.get('WECHAT_MINI_PROGRAM_ENABLED', 'false').lower() == 'true',
+    },
+    'alipay': {
+        'app_id': os.environ.get('ALIPAY_APP_ID', ''),
+        'private_key': os.environ.get('ALIPAY_PRIVATE_KEY', ''),
+        'enabled': os.environ.get('ALIPAY_MINI_PROGRAM_ENABLED', 'false').lower() == 'true',
+    }
+}
+
+# 模板ID配置 - 从环境变量或配置文件读取
+TEMPLATE_IDS = {
+    'booking_reminder_24h': os.environ.get('TEMPLATE_BOOKING_REMINDER_24H', 'TEMPLATE_BOOKING_REMINDER_24H'),
+    'booking_reminder_2h': os.environ.get('TEMPLATE_BOOKING_REMINDER_2H', 'TEMPLATE_BOOKING_REMINDER_2H'),
+    'booking_confirmed': os.environ.get('TEMPLATE_BOOKING_CONFIRMED', 'TEMPLATE_BOOKING_CONFIRMED'),
+    'booking_cancelled': os.environ.get('TEMPLATE_BOOKING_CANCELLED', 'TEMPLATE_BOOKING_CANCELLED'),
+    'contract_sign': os.environ.get('TEMPLATE_CONTRACT_SIGN', 'TEMPLATE_CONTRACT_SIGN'),
+    'payment_success': os.environ.get('TEMPLATE_PAYMENT_SUCCESS', 'TEMPLATE_PAYMENT_SUCCESS'),
+    'deposit_released': os.environ.get('TEMPLATE_DEPOSIT_RELEASED', 'TEMPLATE_DEPOSIT_RELEASED'),
+    'review_reminder': os.environ.get('TEMPLATE_REVIEW_REMINDER', 'TEMPLATE_REVIEW_REMINDER'),
+}
+
+# 访问令牌缓存
+_access_token_cache = {
+    'wechat': {'token': None, 'expires_at': 0},
+    'alipay': {'token': None, 'expires_at': 0}
+}
+
+def get_wechat_access_token():
+    """获取微信小程序访问令牌（带缓存）"""
+    import time
+    
+    cache = _access_token_cache['wechat']
+    now = time.time()
+    
+    # 检查缓存是否有效（提前5分钟过期）
+    if cache['token'] and cache['expires_at'] > now + 300:
+        return cache['token']
+    
+    config = MINI_PROGRAM_CONFIG['wechat']
+    if not config['enabled'] or not config['app_id'] or not config['app_secret']:
+        logger.warning("WeChat mini-program not configured")
+        return None
+    
+    try:
+        import requests
+        
+        url = "https://api.weixin.qq.com/cgi-bin/token"
+        params = {
+            'grant_type': 'client_credential',
+            'appid': config['app_id'],
+            'secret': config['app_secret']
+        }
+        
+        response = requests.get(url, params=params, timeout=10)
+        result = response.json()
+        
+        if 'access_token' in result:
+            cache['token'] = result['access_token']
+            cache['expires_at'] = now + result.get('expires_in', 7200)
+            logger.info("Successfully obtained WeChat access token")
+            return result['access_token']
+        else:
+            logger.error(f"Failed to get WeChat access token: {result}")
+            return None
+            
+    except Exception as e:
+        logger.error(f"Error getting WeChat access token: {str(e)}")
+        return None
+
+def send_wechat_template_message(user, template_id, data, page=None, miniprogram_state='formal'):
+    """
+    发送微信小程序模板消息
+    
+    参数:
+        user: User对象（需要有wechat_openid字段）
+        template_id: 模板ID
+        data: 模板数据字典，格式如 {'thing1': {'value': '张三'}, 'time2': {'value': '2026-04-25 10:00'}}
+        page: 点击跳转的小程序页面路径
+        miniprogram_state: 小程序状态 'developer'|'trial'|'formal'
+    """
+    if not MINI_PROGRAM_CONFIG['wechat']['enabled']:
+        logger.info("WeChat mini-program disabled, skipping template message")
+        return {'success': False, 'reason': 'WeChat mini-program not enabled'}
+    
+    access_token = get_wechat_access_token()
+    if not access_token:
+        return {'success': False, 'reason': 'Failed to get access token'}
+    
+    # 获取用户的openid - 假设User模型有wechat_openid字段
+    # 如果没有，可以从数据库查询或其他方式获取
+    openid = getattr(user, 'wechat_openid', None)
+    if not openid:
+        logger.warning(f"User {user.id} has no WeChat openid")
+        return {'success': False, 'reason': 'No openid for user'}
+    
+    try:
+        import requests
+        
+        url = f"https://api.weixin.qq.com/cgi-bin/message/subscribe/send?access_token={access_token}"
+        
+        payload = {
+            'touser': openid,
+            'template_id': template_id,
+            'data': data,
+        }
+        
+        if page:
+            payload['page'] = page
+        
+        # 订阅消息不需要miniprogram_state，统一服务消息需要
+        # payload['miniprogram_state'] = miniprogram_state
+        
+        response = requests.post(url, json=payload, timeout=10)
+        result = response.json()
+        
+        if result.get('errcode') == 0:
+            logger.info(f"Successfully sent WeChat template message to user {user.id}")
+            return {'success': True, 'message_id': result.get('msgid')}
+        else:
+            logger.error(f"Failed to send WeChat template message: {result}")
+            return {'success': False, 'error': result}
+            
+    except Exception as e:
+        logger.error(f"Error sending WeChat template message: {str(e)}")
+        return {'success': False, 'error': str(e)}
+
+def build_template_data(template_type, **kwargs):
+    """
+    根据模板类型构建标准格式的模板数据
+    
+    不同的小程序模板有不同的关键字段配置，
+    这里提供标准的数据构建函数
+    """
+    # 约拍提醒模板（24小时前）
+    if template_type == 'booking_reminder_24h':
+        return {
+            'thing1': {'value': kwargs.get('photographer_name', '摄影师')[:20]},
+            'time2': {'value': kwargs.get('booking_datetime', '待定')},
+            'thing3': {'value': kwargs.get('location', '待定')[:20]},
+            'thing4': {'value': kwargs.get('notes', '请准时到达')[:20]},
+        }
+    
+    # 约拍提醒模板（2小时前）
+    elif template_type == 'booking_reminder_2h':
+        return {
+            'thing1': {'value': kwargs.get('photographer_name', '摄影师')[:20]},
+            'time2': {'value': kwargs.get('booking_datetime', '待定')},
+            'thing3': {'value': kwargs.get('location', '待定')[:20]},
+            'thing4': {'value': kwargs.get('contact_phone', '请联系对方确认')[:20]},
+        }
+    
+    # 预约确认模板
+    elif template_type == 'booking_confirmed':
+        return {
+            'thing1': {'value': kwargs.get('photographer_name', '摄影师')[:20]},
+            'time2': {'value': kwargs.get('booking_datetime', '待定')},
+            'amount3': {'value': f"¥{kwargs.get('total_amount', 0)}"},
+            'thing4': {'value': kwargs.get('location', '待定')[:20]},
+        }
+    
+    # 预约取消模板
+    elif template_type == 'booking_cancelled':
+        return {
+            'thing1': {'value': kwargs.get('photographer_name', '摄影师')[:20]},
+            'time2': {'value': kwargs.get('booking_datetime', '待定')},
+            'thing3': {'value': kwargs.get('cancel_reason', '用户取消')[:20]},
+            'thing4': {'value': kwargs.get('refund_info', '请查看退款详情')[:20]},
+        }
+    
+    # 订金到账模板
+    elif template_type == 'deposit_released':
+        return {
+            'amount1': {'value': f"¥{kwargs.get('amount', 0)}"},
+            'time2': {'value': kwargs.get('release_time', '待定')},
+            'thing3': {'value': kwargs.get('client_name', '客户')[:20]},
+            'thing4': {'value': kwargs.get('notes', '预约已完成')[:20]},
+        }
+    
+    # 合同签署提醒
+    elif template_type == 'contract_sign':
+        return {
+            'thing1': {'value': kwargs.get('contract_title', '约拍合同')[:20]},
+            'time2': {'value': kwargs.get('expire_time', '请尽快签署')},
+            'thing3': {'value': kwargs.get('amount', f"¥{kwargs.get('total_amount', 0)}")[:20]},
+            'thing4': {'value': kwargs.get('action', '请点击查看详情')[:20]},
+        }
+    
+    # 默认返回
+    else:
+        result = {}
+        for key, value in kwargs.items():
+            if key not in ['template_id', 'page', 'miniprogram_state']:
+                result[key] = {'value': str(value)[:20] if isinstance(value, str) else value}
+        return result
+
+def send_template_message(user, template_type, **kwargs):
+    """
+    统一的模板消息发送接口
+    
+    支持发送站内通知 + 小程序模板消息
+    
+    参数:
+        user: User对象
+        template_type: 模板类型，如 'booking_reminder_24h', 'booking_confirmed' 等
+        **kwargs: 模板需要的动态数据
+    
+    示例:
+        send_template_message(
+            user,
+            'booking_reminder_24h',
+            photographer_name='张三摄影师',
+            booking_datetime='2026-04-26 10:00',
+            location='颐和园',
+            page='/pages/booking/detail?id=123'
+        )
+    """
+    # 1. 构建模板数据
+    template_data = build_template_data(template_type, **kwargs)
+    
+    # 2. 获取模板ID
+    template_id = TEMPLATE_IDS.get(template_type)
+    if not template_id:
+        logger.warning(f"No template ID configured for type: {template_type}")
+    
+    # 3. 发送微信小程序模板消息（如果启用）
+    wechat_result = None
+    if MINI_PROGRAM_CONFIG['wechat']['enabled'] and template_id:
+        page = kwargs.get('page')
+        wechat_result = send_wechat_template_message(
+            user=user,
+            template_id=template_id,
+            data=template_data,
+            page=page
+        )
+        if wechat_result and wechat_result.get('success'):
+            logger.info(f"Template message sent via WeChat to user {user.id}")
+        else:
+            logger.warning(f"Failed to send WeChat template message to user {user.id}: {wechat_result}")
+    
+    # 4. 记录发送日志（用于调试和审计）
+    logger.info(f"[Template Message] Type: {template_type}")
+    logger.info(f"  Target User: {user.id} ({user.username})")
+    logger.info(f"  Template Data: {json.dumps(template_data, ensure_ascii=False)}")
+    if wechat_result:
+        logger.info(f"  WeChat Result: {wechat_result}")
+    
+    return {
+        'success': True,
+        'template_type': template_type,
+        'wechat_sent': wechat_result.get('success', False) if wechat_result else False,
+        'template_data': template_data
+    }
+
+def send_booking_reminder(user, booking, hours_before):
+    """
+    发送约拍提醒消息（站内通知 + 小程序模板消息）
+    
+    参数:
+        user: 接收通知的用户（客户或摄影师）
+        booking: Booking对象
+        hours_before: 提前多少小时（24或2）
+    """
+    from models import PhotographerProfile, UserProfile
+    
+    booking_date_str = booking.booking_date.strftime('%Y-%m-%d') if booking.booking_date else ""
+    start_time_str = booking.start_time.strftime('%H:%M') if booking.start_time else ""
+    booking_datetime = f"{booking_date_str} {start_time_str}"
+    
+    # 判断是客户还是摄影师接收消息
+    is_client = user.id == booking.user_id
+    
+    if is_client:
+        # 客户接收 - 显示摄影师信息
+        photographer = PhotographerProfile.query.filter_by(user_id=booking.photographer_id).first()
+        other_party_name = photographer.real_name if photographer else "摄影师"
+        template_type = 'booking_reminder_24h' if hours_before >= 24 else 'booking_reminder_2h'
+        page = f"/pages/booking/detail?id={booking.id}"
+        
+        content = (f'您预约的 {other_party_name} 的拍摄服务将在{hours_before}小时后开始。\n'
+                   f'时间：{booking_datetime}\n'
+                   f'地点：{booking.location or "待定"}')
+    else:
+        # 摄影师接收 - 显示客户信息
+        client = UserProfile.query.filter_by(user_id=booking.user_id).first()
+        other_party_name = client.real_name if client else "客户"
+        template_type = 'booking_reminder_24h' if hours_before >= 24 else 'booking_reminder_2h'
+        page = f"/pages/booking/photographer-detail?id={booking.id}"
+        
+        content = (f'您与 {other_party_name} 的拍摄服务将在{hours_before}小时后开始。\n'
+                   f'时间：{booking_datetime}\n'
+                   f'地点：{booking.location or "待定"}')
+    
+    # 1. 创建站内通知
+    try:
+        notification = Notification(
+            user_id=user.id,
+            notification_type=Notification.TYPE_REMINDER,
+            title=f'约拍{hours_before}小时提醒',
+            content=content,
+            template_id=TEMPLATE_IDS.get(template_type),
+            template_data=json.dumps({
+                'other_party_name': other_party_name,
+                'booking_datetime': booking_datetime,
+                'location': booking.location or '待定',
+                'hours_before': hours_before
+            }, ensure_ascii=False),
+            booking_id=booking.id,
+            scheduled_at=datetime.now(),
+            status=Notification.STATUS_SENT,
+            sent_at=datetime.now()
+        )
+        db.session.add(notification)
+        db.session.commit()
+    except Exception as e:
+        logger.error(f"Failed to create notification: {str(e)}")
+        db.session.rollback()
+    
+    # 2. 发送小程序模板消息
+    try:
+        send_template_message(
+            user=user,
+            template_type=template_type,
+            photographer_name=other_party_name if is_client else other_party_name,
+            client_name=other_party_name if not is_client else None,
+            booking_datetime=booking_datetime,
+            location=booking.location or '待定',
+            page=page
+        )
+    except Exception as e:
+        logger.error(f"Failed to send template message: {str(e)}")
+    
+    return True
+
 def create_scheduled_tasks_for_booking(booking):
     """为预约创建定时提醒任务"""
     if not booking.booking_date or not booking.start_time:
@@ -73,119 +415,6 @@ def cancel_scheduled_tasks_for_booking(booking_id):
     
     db.session.commit()
 
-def send_template_message(user, template_type, data):
-    """
-    模拟发送小程序模板消息
-    在实际应用中，这里会调用微信/支付宝等小程序的模板消息接口
-    """
-    # This is a mock implementation
-    # In production, you would call the actual mini-program API
-    
-    template_configs = {
-        'booking_reminder': {
-            'title': '约拍提醒',
-            'template_id': 'TEMPLATE_BOOKING_REMINDER'
-        },
-        'booking_confirmed': {
-            'title': '预约确认',
-            'template_id': 'TEMPLATE_BOOKING_CONFIRMED'
-        },
-        'contract_sign': {
-            'title': '合同签署提醒',
-            'template_id': 'TEMPLATE_CONTRACT_SIGN'
-        },
-        'payment_reminder': {
-            'title': '付款提醒',
-            'template_id': 'TEMPLATE_PAYMENT_REMINDER'
-        }
-    }
-    
-    config = template_configs.get(template_type, {
-        'title': '系统通知',
-        'template_id': 'TEMPLATE_DEFAULT'
-    })
-    
-    # Log the message for debugging
-    print(f"[Template Message] To: {user.id} ({user.username})")
-    print(f"  Type: {template_type}")
-    print(f"  Title: {config['title']}")
-    print(f"  Data: {json.dumps(data, ensure_ascii=False)}")
-    
-    return True
-
-def create_booking_reminder_notification(booking, hours_before):
-    """创建拍摄提醒通知"""
-    # Get user info
-    user = User.query.get(booking.user_id)
-    photographer = User.query.get(booking.photographer_id)
-    
-    user_profile = user.user_profile if user else None
-    photog_profile = photographer.photographer_profile if photographer else None
-    
-    time_label = "24小时" if hours_before >= 24 else f"{hours_before}小时"
-    
-    # Format time for display
-    booking_date_str = booking.booking_date.strftime('%Y-%m-%d') if booking.booking_date else ""
-    start_time_str = booking.start_time.strftime('%H:%M') if booking.start_time else ""
-    
-    # Notification for user
-    if user:
-        user_notif = Notification(
-            user_id=user.id,
-            notification_type=Notification.TYPE_REMINDER,
-            title=f'约拍{time_label}提醒',
-            content=f'您预约的 {photog_profile.real_name if photog_profile else "摄影师"} 的拍摄服务将在{time_label}后开始。\n时间：{booking_date_str} {start_time_str}\n地点：{booking.location or "待定"}',
-            template_id='TEMPLATE_BOOKING_REMINDER',
-            template_data=json.dumps({
-                'photographer_name': photog_profile.real_name if photog_profile else '摄影师',
-                'booking_date': booking_date_str,
-                'start_time': start_time_str,
-                'location': booking.location or '待定',
-                'hours_before': time_label
-            }),
-            booking_id=booking.id,
-            scheduled_at=datetime.now()
-        )
-        db.session.add(user_notif)
-        
-        # Send template message (mock)
-        send_template_message(user, 'booking_reminder', {
-            'photographer': photog_profile.real_name if photog_profile else '摄影师',
-            'date': booking_date_str,
-            'time': start_time_str,
-            'location': booking.location or '待定'
-        })
-    
-    # Notification for photographer
-    if photographer:
-        photog_notif = Notification(
-            user_id=photographer.id,
-            notification_type=Notification.TYPE_REMINDER,
-            title=f'约拍{time_label}提醒',
-            content=f'您与 {user_profile.real_name if user_profile else "客户"} 的拍摄服务将在{time_label}后开始。\n时间：{booking_date_str} {start_time_str}\n地点：{booking.location or "待定"}',
-            template_id='TEMPLATE_BOOKING_REMINDER',
-            template_data=json.dumps({
-                'client_name': user_profile.real_name if user_profile else '客户',
-                'booking_date': booking_date_str,
-                'start_time': start_time_str,
-                'location': booking.location or '待定',
-                'hours_before': time_label
-            }),
-            booking_id=booking.id,
-            scheduled_at=datetime.now()
-        )
-        db.session.add(photog_notif)
-        
-        # Send template message (mock)
-        send_template_message(photographer, 'booking_reminder', {
-            'client': user_profile.real_name if user_profile else '客户',
-            'date': booking_date_str,
-            'time': start_time_str,
-            'location': booking.location or '待定'
-        })
-    
-    db.session.commit()
-
 def execute_scheduled_task(task):
     """执行定时任务"""
     if task.status != ScheduledTask.STATUS_PENDING:
@@ -210,11 +439,27 @@ def execute_scheduled_task(task):
             return True
         
         if task.task_type == ScheduledTask.TASK_TYPE_REMINDER_24H:
-            create_booking_reminder_notification(booking, hours_before=24)
+            # Send reminder to both user and photographer
+            user = User.query.get(booking.user_id)
+            photographer = User.query.get(booking.photographer_id)
+            
+            if user:
+                send_booking_reminder(user, booking, hours_before=24)
+            if photographer:
+                send_booking_reminder(photographer, booking, hours_before=24)
+            
             task.status = ScheduledTask.STATUS_COMPLETED
             
         elif task.task_type == ScheduledTask.TASK_TYPE_REMINDER_2H:
-            create_booking_reminder_notification(booking, hours_before=2)
+            # Send reminder to both user and photographer
+            user = User.query.get(booking.user_id)
+            photographer = User.query.get(booking.photographer_id)
+            
+            if user:
+                send_booking_reminder(user, booking, hours_before=2)
+            if photographer:
+                send_booking_reminder(photographer, booking, hours_before=2)
+            
             task.status = ScheduledTask.STATUS_COMPLETED
             
         elif task.task_type == ScheduledTask.TASK_TYPE_AUTO_COMPLETE:
@@ -222,6 +467,19 @@ def execute_scheduled_task(task):
             if booking.status == Booking.STATUS_CONFIRMED:
                 booking.status = Booking.STATUS_COMPLETED
                 task.status = ScheduledTask.STATUS_COMPLETED
+                
+                # Auto-release deposit after booking is completed
+                try:
+                    from models import Deposit
+                    
+                    deposit = Deposit.query.filter_by(booking_id=booking.id).first()
+                    if deposit and deposit.status in [Deposit.STATUS_PAID, Deposit.STATUS_HELD]:
+                        deposit.status = Deposit.STATUS_RELEASED
+                        deposit.released_at = datetime.now()
+                        
+                        logger.info(f"Auto-released deposit {deposit.id} for booking {booking.id}")
+                except Exception as e:
+                    logger.error(f"Failed to auto-release deposit: {str(e)}")
             else:
                 task.status = ScheduledTask.STATUS_CANCELLED
                 task.error_message = f"Booking status is {booking.status}, not completing"

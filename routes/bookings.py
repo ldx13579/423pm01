@@ -400,7 +400,7 @@ def cancel_booking(booking_id):
 @bookings_bp.route('/<int:booking_id>/complete', methods=['POST'])
 @login_required
 def complete_booking(booking_id):
-    # Either user or photographer can mark as complete
+    """Either user or photographer can mark as complete"""
     booking = Booking.query.get_or_404(booking_id)
     
     if current_user.id not in [booking.user_id, booking.photographer_id]:
@@ -413,13 +413,56 @@ def complete_booking(booking_id):
         booking.status = Booking.STATUS_COMPLETED
         db.session.commit()
         
+        # Auto-release deposit after booking is completed
+        deposit = None
+        try:
+            from models import Deposit, Notification
+            
+            deposit = Deposit.query.filter_by(booking_id=booking.id).first()
+            if deposit and deposit.status in [Deposit.STATUS_PAID, Deposit.STATUS_HELD]:
+                deposit.status = Deposit.STATUS_RELEASED
+                deposit.released_at = datetime.now()
+                deposit.released_by = current_user.id
+                
+                # Create notifications for deposit release
+                # Notify user
+                user_notif = Notification(
+                    user_id=deposit.user_id,
+                    notification_type=Notification.TYPE_PAYMENT,
+                    title='订金已结算',
+                    content=f'预约已完成，订金 ¥{deposit.amount} 已结算给摄影师',
+                    deposit_id=deposit.id,
+                    booking_id=booking.id
+                )
+                db.session.add(user_notif)
+                
+                # Notify photographer
+                photog_notif = Notification(
+                    user_id=deposit.photographer_id,
+                    notification_type=Notification.TYPE_PAYMENT,
+                    title='订金已到账',
+                    content=f'预约已完成，订金 ¥{deposit.amount} 已结算到您的账户',
+                    deposit_id=deposit.id,
+                    booking_id=booking.id
+                )
+                db.session.add(photog_notif)
+                
+                db.session.commit()
+                
+        except Exception as e:
+            # Log error but don't fail the booking completion
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.error(f"Failed to auto-release deposit: {str(e)}")
+        
         return jsonify({
             'message': 'Booking completed successfully',
             'booking': {
                 'id': booking.id,
                 'status': booking.status,
                 'updated_at': booking.updated_at.isoformat()
-            }
+            },
+            'deposit_released': deposit is not None and deposit.status == Deposit.STATUS_RELEASED
         }), 200
     
     except Exception as e:

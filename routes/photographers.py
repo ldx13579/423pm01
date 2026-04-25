@@ -6,6 +6,12 @@ from models import User, PhotographerProfile, Availability, Booking, Style, City
 
 photographers_bp = Blueprint('photographers', __name__)
 
+def _match_comma_separated_id(column, target_id):
+    """精确匹配逗号分隔的ID列表中的某个值"""
+    from sqlalchemy import func, literal
+    target_str = f',{target_id},'
+    return (',' + func.coalesce(column, literal('')) + ',').like(target_str)
+
 @photographers_bp.route('/', methods=['GET'])
 def get_photographers():
     page = request.args.get('page', 1, type=int)
@@ -25,7 +31,7 @@ def get_photographers():
         query = query.filter(PhotographerProfile.city == city)
     
     if style:
-        query = query.filter(PhotographerProfile.styles.like(f'%{style}%'))
+        query = query.filter(_match_comma_separated_id(PhotographerProfile.styles, style))
     
     if min_price is not None:
         query = query.filter(PhotographerProfile.price_per_hour >= min_price)

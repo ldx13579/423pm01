@@ -97,23 +97,44 @@ def create_deposit_notification(deposit, event_type, amount=None, reason=None):
     except Exception:
         db.session.rollback()
 
-def calculate_refund_amount(deposit, booking):
-    """根据取消时间计算退款金额"""
+def calculate_refund_amount(deposit, booking, cancelled_by):
+    """根据取消方和取消时间计算退款金额
+    
+    参数:
+        cancelled_by: 'user' 或 'photographer'
+    
+    返回:
+        (refund_amount, refund_note, penalty_amount)
+        - refund_amount: 退还给用户的金额
+        - refund_note: 说明文字
+        - penalty_amount: 违约金金额（摄影师取消时才会有）
+    """
     if not booking.booking_date:
-        return 0, "无法确定拍摄日期"
+        return 0, "无法确定拍摄日期", 0
     
     today = datetime.now().date()
     days_until_booking = (booking.booking_date - today).days
     
-    if days_until_booking >= 7:
-        # 提前7天以上，全额退款
-        return deposit.amount, "提前7天以上取消，全额退款"
-    elif days_until_booking >= 3:
-        # 提前3-7天，退还50%
-        return deposit.amount * 0.5, "提前3-7天取消，退还50%"
+    if cancelled_by == 'photographer':
+        # 摄影师取消：全额退还订金 + 支付违约金（订金的20%）
+        penalty_amount = round(deposit.amount * 0.2, 2)
+        refund_amount = deposit.amount
+        refund_note = f"摄影师取消，全额退还订金 ¥{refund_amount}，并支付违约金 ¥{penalty_amount}"
+        return refund_amount, refund_note, penalty_amount
+    
     else:
-        # 提前3天内，不退款
-        return 0, "提前3天内取消，订金不予退还"
+        # 用户取消：按时间计算退款比例
+        if days_until_booking >= 7:
+            refund_amount = deposit.amount
+            refund_note = "提前7天以上取消，全额退还订金"
+        elif days_until_booking >= 3:
+            refund_amount = round(deposit.amount * 0.5, 2)
+            refund_note = "提前3-7天取消，退还50%订金"
+        else:
+            refund_amount = 0
+            refund_note = "提前3天内取消，订金不予退还"
+        
+        return refund_amount, refund_note, 0
 
 @deposit_bp.route('/create/<int:booking_id>', methods=['POST'])
 @login_required
@@ -272,12 +293,15 @@ def release_deposit(deposit_id):
 @deposit_bp.route('/refund/<int:deposit_id>', methods=['POST'])
 @login_required
 def request_refund(deposit_id):
-    """申请退款"""
+    """申请退款（用户或摄影师取消预约时）"""
     deposit = Deposit.query.get_or_404(deposit_id)
     
-    # Check authorization - only user can request refund
-    if current_user.id != deposit.user_id:
-        return jsonify({'error': 'Only the user can request refund'}), 403
+    # Check authorization - user or photographer can cancel
+    if current_user.id not in [deposit.user_id, deposit.photographer_id]:
+        return jsonify({'error': 'Not authorized'}), 403
+    
+    # Determine who is cancelling
+    cancelled_by = 'user' if current_user.id == deposit.user_id else 'photographer'
     
     # Check status
     if deposit.status not in [Deposit.STATUS_PAID, Deposit.STATUS_HELD]:
@@ -290,14 +314,16 @@ def request_refund(deposit_id):
     data = request.get_json() or {}
     reason = data.get('reason', 'User requested refund')
     
-    # Calculate refund amount based on cancellation policy
-    refund_amount, refund_note = calculate_refund_amount(deposit, booking)
+    # Calculate refund amount based on cancellation policy and who is cancelling
+    refund_amount, refund_note, penalty_amount = calculate_refund_amount(deposit, booking, cancelled_by)
     
     try:
-        if refund_amount <= 0:
+        # User cancelled but no refund available
+        if cancelled_by == 'user' and refund_amount <= 0:
             return jsonify({
                 'error': 'No refund available',
-                'reason': refund_note
+                'reason': refund_note,
+                'cancelled_by': cancelled_by
             }), 400
         
         # Update deposit status
@@ -310,17 +336,21 @@ def request_refund(deposit_id):
         # Create notifications
         create_deposit_notification(deposit, 'refunded', reason=refund_note)
         
-        return jsonify({
+        response_data = {
             'message': 'Refund processed successfully',
+            'cancelled_by': cancelled_by,
             'deposit': {
                 'id': deposit.id,
                 'amount': deposit.amount,
                 'refund_amount': refund_amount,
+                'penalty_amount': penalty_amount,
                 'refund_reason': deposit.refund_reason,
                 'refunded_at': deposit.refunded_at.isoformat() if deposit.refunded_at else None,
                 'status': deposit.status
             }
-        }), 200
+        }
+        
+        return jsonify(response_data), 200
         
     except Exception as e:
         db.session.rollback()

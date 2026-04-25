@@ -11,6 +11,17 @@ portfolio_bp = Blueprint('portfolio', __name__)
 
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 
+def _match_comma_separated_id(column, target_id):
+    """精确匹配逗号分隔的ID列表中的某个值
+    解决 LIKE '%1%' 会匹配 1,10,11 的问题
+    
+    在SQLite中使用: ',' || column || ',' LIKE '%,target_id,%'
+    """
+    from sqlalchemy import func, literal
+    
+    target_str = f',{target_id},'
+    return (',' + func.coalesce(column, literal('')) + ',').like(target_str)
+
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
@@ -308,10 +319,10 @@ def get_photographer_albums(photographer_id):
     )
     
     if style:
-        query = query.filter(PortfolioAlbum.styles.like(f'%{style}%'))
+        query = query.filter(_match_comma_separated_id(PortfolioAlbum.styles, style))
     
     if scene:
-        query = query.filter(PortfolioAlbum.scenes.like(f'%{scene}%'))
+        query = query.filter(_match_comma_separated_id(PortfolioAlbum.scenes, scene))
     
     pagination = query.order_by(PortfolioAlbum.created_at.desc()).paginate(
         page=page, per_page=per_page, error_out=False
@@ -489,10 +500,10 @@ def explore_portfolios():
         )
     
     if style:
-        query = query.filter(PortfolioAlbum.styles.like(f'%{style}%'))
+        query = query.filter(_match_comma_separated_id(PortfolioAlbum.styles, style))
     
     if scene:
-        query = query.filter(PortfolioAlbum.scenes.like(f'%{scene}%'))
+        query = query.filter(_match_comma_separated_id(PortfolioAlbum.scenes, scene))
     
     # Sort
     if sort_by == 'popular':
