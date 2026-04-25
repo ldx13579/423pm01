@@ -397,10 +397,124 @@ def cancel_booking(booking_id):
         db.session.rollback()
         return jsonify({'error': f'Failed to cancel booking: {str(e)}'}), 500
 
+@bookings_bp.route('/<int:booking_id>/confirm-service', methods=['POST'])
+@login_required
+def confirm_service_completed(booking_id):
+    """
+    用户确认服务完成并结算订金
+    
+    此接口只能由用户调用，用于确认收到摄影师的服务。
+    确认后订金将自动结算给摄影师。
+    """
+    if current_user.role != 'user':
+        return jsonify({'error': 'Only users can confirm service completion'}), 403
+    
+    booking = Booking.query.get_or_404(booking_id)
+    
+    if booking.user_id != current_user.id:
+        return jsonify({'error': 'Not authorized to confirm this booking'}), 403
+    
+    if booking.status != Booking.STATUS_CONFIRMED:
+        return jsonify({'error': f'Cannot confirm booking with status: {booking.status}'}), 400
+    
+    data = request.get_json() or {}
+    rating = data.get('rating')
+    comment = data.get('comment')
+    
+    try:
+        # Mark booking as completed
+        booking.status = Booking.STATUS_COMPLETED
+        db.session.commit()
+        
+        deposit = None
+        deposit_released = False
+        
+        # Auto-release deposit
+        try:
+            from models import Deposit, Notification, PhotographerProfile
+            
+            deposit = Deposit.query.filter_by(booking_id=booking.id).first()
+            if deposit and deposit.status in [Deposit.STATUS_PAID, Deposit.STATUS_HELD]:
+                deposit.status = Deposit.STATUS_RELEASED
+                deposit.released_at = datetime.now()
+                deposit.released_by = current_user.id
+                deposit_released = True
+                
+                # Get photographer info for notification
+                photographer = User.query.get(booking.photographer_id)
+                photog_profile = photographer.photographer_profile if photographer else None
+                photog_name = photog_profile.real_name if photog_profile else '摄影师'
+                
+                # Notify user
+                user_notif = Notification(
+                    user_id=deposit.user_id,
+                    notification_type=Notification.TYPE_PAYMENT,
+                    title='服务已确认，订金已结算',
+                    content=f'您已确认收到 {photog_name} 的服务，订金 ¥{deposit.amount} 已结算给摄影师。感谢您的使用！',
+                    deposit_id=deposit.id,
+                    booking_id=booking.id
+                )
+                db.session.add(user_notif)
+                
+                # Notify photographer
+                client = User.query.get(booking.user_id)
+                client_profile = client.user_profile if client else None
+                client_name = client_profile.real_name if client_profile else '客户'
+                
+                photog_notif = Notification(
+                    user_id=deposit.photographer_id,
+                    notification_type=Notification.TYPE_PAYMENT,
+                    title='客户已确认服务，订金已到账',
+                    content=f'{client_name} 已确认收到您的服务，订金 ¥{deposit.amount} 已结算到您的账户。',
+                    deposit_id=deposit.id,
+                    booking_id=booking.id
+                )
+                db.session.add(photog_notif)
+                
+                db.session.commit()
+                
+                # Update photographer's review count if rating provided
+                if rating and photog_profile:
+                    # This is a simple rating, proper review should go through review API
+                    # But we can update the photographer's stats
+                    pass
+                    
+        except Exception as e:
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.error(f"Failed to release deposit during service confirmation: {str(e)}")
+        
+        return jsonify({
+            'message': 'Service confirmed successfully. Deposit has been released to the photographer.',
+            'booking': {
+                'id': booking.id,
+                'status': booking.status,
+                'completed_at': booking.updated_at.isoformat()
+            },
+            'deposit': {
+                'amount': deposit.amount if deposit else None,
+                'released': deposit_released,
+                'released_at': deposit.released_at.isoformat() if deposit and deposit.released_at else None
+            }
+        }), 200
+    
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': f'Failed to confirm service: {str(e)}'}), 500
+
 @bookings_bp.route('/<int:booking_id>/complete', methods=['POST'])
 @login_required
 def complete_booking(booking_id):
-    """Either user or photographer can mark as complete"""
+    """
+    (Deprecated - 推荐使用 confirm-service 接口)
+    
+    用户或摄影师标记预约完成。
+    
+    注意：如果您是用户，想要确认服务并结算订金，
+    请使用 POST /api/bookings/<id>/confirm-service 接口。
+    
+    此接口保留用于摄影师标记拍摄完成，或系统自动完成。
+    """
     booking = Booking.query.get_or_404(booking_id)
     
     if current_user.id not in [booking.user_id, booking.photographer_id]:
@@ -409,11 +523,20 @@ def complete_booking(booking_id):
     if booking.status != Booking.STATUS_CONFIRMED:
         return jsonify({'error': f'Cannot complete booking with status: {booking.status}'}), 400
     
+    # Check if user is trying to use this endpoint instead of confirm-service
+    if current_user.id == booking.user_id:
+        return jsonify({
+            'warning': 'Please use /confirm-service endpoint to confirm service and release deposit',
+            'suggested_endpoint': f'POST /api/bookings/{booking_id}/confirm-service',
+            'message': 'The /complete endpoint is for photographer use only or system auto-completion. Use /confirm-service for user confirmation.'
+        }), 303  # Multiple Choices / Redirection hint
+    
     try:
         booking.status = Booking.STATUS_COMPLETED
         db.session.commit()
         
-        # Auto-release deposit after booking is completed
+        # Auto-release deposit after booking is completed (only if photographer marks complete)
+        # Note: User should use confirm-service for explicit confirmation
         deposit = None
         try:
             from models import Deposit, Notification
@@ -429,8 +552,8 @@ def complete_booking(booking_id):
                 user_notif = Notification(
                     user_id=deposit.user_id,
                     notification_type=Notification.TYPE_PAYMENT,
-                    title='订金已结算',
-                    content=f'预约已完成，订金 ¥{deposit.amount} 已结算给摄影师',
+                    title='预约已完成，订金待确认',
+                    content=f'摄影师标记拍摄已完成。请确认服务是否满意，确认后订金将结算给摄影师。',
                     deposit_id=deposit.id,
                     booking_id=booking.id
                 )
@@ -440,8 +563,8 @@ def complete_booking(booking_id):
                 photog_notif = Notification(
                     user_id=deposit.photographer_id,
                     notification_type=Notification.TYPE_PAYMENT,
-                    title='订金已到账',
-                    content=f'预约已完成，订金 ¥{deposit.amount} 已结算到您的账户',
+                    title='拍摄已标记完成',
+                    content=f'您已标记拍摄完成，等待客户确认服务。',
                     deposit_id=deposit.id,
                     booking_id=booking.id
                 )
@@ -450,19 +573,18 @@ def complete_booking(booking_id):
                 db.session.commit()
                 
         except Exception as e:
-            # Log error but don't fail the booking completion
             import logging
             logger = logging.getLogger(__name__)
-            logger.error(f"Failed to auto-release deposit: {str(e)}")
+            logger.error(f"Failed to process deposit: {str(e)}")
         
         return jsonify({
-            'message': 'Booking completed successfully',
+            'message': 'Booking marked as completed. Please note: deposit will be released after user confirms service via /confirm-service endpoint.',
             'booking': {
                 'id': booking.id,
                 'status': booking.status,
                 'updated_at': booking.updated_at.isoformat()
             },
-            'deposit_released': deposit is not None and deposit.status == Deposit.STATUS_RELEASED
+            'note': 'Deposit will be released after user confirms service. Use /confirm-service endpoint for user confirmation.'
         }), 200
     
     except Exception as e:

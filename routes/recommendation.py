@@ -516,3 +516,384 @@ def get_trending_photographers():
         'pages': pagination.pages,
         'current_page': page
     }), 200
+
+@recommendation_bp.route('/for-you', methods=['GET'])
+@login_required
+def get_for_you_recommendations():
+    """
+    智能推荐：为你推荐
+    
+    这个接口会根据用户情况选择最佳推荐策略：
+    1. 如果用户有足够的浏览历史：使用个性化推荐
+    2. 如果用户有偏好设置：使用偏好推荐
+    3. 否则：使用热门/同城/认证摄影师推荐
+    """
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 10, type=int)
+    city = request.args.get('city')
+    include_breakdown = request.args.get('breakdown', 'false').lower() == 'true'
+    
+    # 获取用户信息
+    user_profile = current_user.user_profile if current_user.role == 'user' else None
+    
+    # 分析用户偏好
+    user_prefs = analyze_user_preferences(current_user.id)
+    
+    # 检查是否有足够的浏览历史
+    has_enough_history = user_prefs.get('total_views', 0) >= 3
+    has_preferences = len(user_prefs.get('preferred_styles', [])) > 0 or len(user_prefs.get('preferred_cities', [])) > 0
+    
+    # 决定推荐策略
+    strategy = 'default'
+    if has_enough_history or has_preferences:
+        strategy = 'personalized'
+    
+    # 基础查询
+    query = PhotographerProfile.query
+    
+    # 应用城市筛选
+    if city:
+        query = query.filter_by(city=city)
+    elif user_profile and user_profile.city:
+        query = query.filter_by(city=user_profile.city)
+    
+    if strategy == 'personalized':
+        # 使用个性化推荐
+        collaborative_pids = get_collaborative_recommendations(current_user.id, limit=20)
+        photographers = query.all()
+        
+        scored_photographers = []
+        for photog_profile in photographers:
+            user = photog_profile.user
+            if not user:
+                continue
+            
+            score, breakdown = calculate_similarity_score(user, user_prefs, user_profile)
+            
+            # 协同过滤加分
+            collaborative_boost = 0.0
+            if user.id in collaborative_pids:
+                collaborative_boost = 1.5
+                score += collaborative_boost
+            
+            scored_photographers.append({
+                'photographer': user,
+                'profile': photog_profile,
+                'score': score,
+                'breakdown': breakdown,
+                'collaborative_boost': collaborative_boost
+            })
+        
+        # 按分数排序
+        scored_photographers.sort(key=lambda x: x['score'], reverse=True)
+        
+        # 分页
+        total = len(scored_photographers)
+        start_idx = (page - 1) * per_page
+        end_idx = start_idx + per_page
+        paginated = scored_photographers[start_idx:end_idx]
+        
+        # 格式化结果
+        results = []
+        for item in paginated:
+            result = _format_photographer_result(
+                item['photographer'], 
+                item['profile'], 
+                include_breakdown,
+                item['breakdown'],
+                item['score'],
+                item['collaborative_boost']
+            )
+            results.append(result)
+        
+        return jsonify({
+            'photographers': results,
+            'total': total,
+            'pages': (total + per_page - 1) // per_page,
+            'current_page': page,
+            'strategy': strategy,
+            'user_preferences': {
+                'preferred_cities': user_prefs['preferred_cities'],
+                'preferred_styles': user_prefs['preferred_styles'],
+                'total_views': user_prefs['total_views'],
+                'total_likes': user_prefs['total_likes']
+            }
+        }), 200
+    
+    else:
+        # 默认推荐策略：认证摄影师 + 高评分 + 多评价
+        # 排序：认证优先 > 评分高 > 评价多
+        
+        # 先获取认证摄影师
+        from sqlalchemy import case
+        
+        # 按权重排序
+        # 认证摄影师权重最高，然后是评分，然后是评价数量
+        pagination = query.order_by(
+            PhotographerProfile.is_verified.desc(),
+            PhotographerProfile.average_rating.desc().nullslast(),
+            PhotographerProfile.review_count.desc()
+        ).paginate(page=page, per_page=per_page, error_out=False)
+        
+        results = []
+        for profile in pagination.items:
+            user = profile.user
+            if not user:
+                continue
+            
+            # 计算默认分数
+            base_score = 5.0  # 基础分
+            if profile.is_verified:
+                base_score += 2.0  # 认证加分
+            if profile.average_rating:
+                base_score += (profile.average_rating - 3.0) * 0.5  # 评分加分（3分以上加分）
+            if profile.review_count > 0:
+                base_score += min(1.0, profile.review_count * 0.05)  # 评价数量加分
+            
+            breakdown = {
+                'default_strategy': {'score': base_score, 'reason': '默认推荐策略'}
+            }
+            if profile.is_verified:
+                breakdown['verified'] = {'score': 2.0, 'reason': '认证摄影师'}
+            
+            result = _format_photographer_result(
+                user, 
+                profile, 
+                include_breakdown,
+                breakdown,
+                round(base_score, 2),
+                0.0
+            )
+            results.append(result)
+        
+        return jsonify({
+            'photographers': results,
+            'total': pagination.total,
+            'pages': pagination.pages,
+            'current_page': page,
+            'strategy': 'default',
+            'note': 'Showing recommended photographers based on popularity. Browse more photographers to get personalized recommendations.',
+            'tip': 'You can set your preferences at PUT /api/recommendation/preferences'
+        }), 200
+
+def _format_photographer_result(user, profile, include_breakdown, breakdown, score, collaborative_boost):
+    """格式化摄影师结果"""
+    styles_list = []
+    if profile.styles:
+        for sid in profile.styles.split(','):
+            if sid.strip():
+                style = Style.query.get(int(sid.strip()))
+                if style:
+                    styles_list.append({'id': style.id, 'name': style.name})
+    
+    result = {
+        'id': user.id,
+        'username': user.username,
+        'real_name': profile.real_name,
+        'avatar': profile.avatar,
+        'city': profile.city,
+        'introduction': profile.introduction,
+        'price_per_hour': profile.price_per_hour,
+        'price_per_day': profile.price_per_day,
+        'styles': styles_list,
+        'average_rating': profile.average_rating,
+        'review_count': profile.review_count,
+        'is_verified': profile.is_verified,
+        'recommendation_score': score
+    }
+    
+    if include_breakdown:
+        result['recommendation_breakdown'] = breakdown
+        if collaborative_boost > 0:
+            result['collaborative_recommendation'] = True
+    
+    return result
+
+@recommendation_bp.route('/browse', methods=['POST'])
+@login_required
+def record_browse_history():
+    """
+    记录用户对摄影师的浏览
+    
+    调用此接口会更新用户的浏览历史，用于个性化推荐。
+    当用户查看摄影师详情时应该调用此接口。
+    """
+    data = request.get_json()
+    if not data:
+        return jsonify({'error': 'No data provided'}), 400
+    
+    photographer_id = data.get('photographer_id')
+    if not photographer_id:
+        return jsonify({'error': 'photographer_id is required'}), 400
+    
+    # 验证摄影师存在
+    photog_profile = PhotographerProfile.query.filter_by(user_id=photographer_id).first()
+    if not photog_profile:
+        return jsonify({'error': 'Photographer not found'}), 404
+    
+    try:
+        # 记录浏览历史
+        from models import BrowseHistory
+        
+        history = BrowseHistory(
+            user_id=current_user.id,
+            photographer_id=photographer_id,
+            view_type=data.get('view_type', 'profile'),
+            view_duration=data.get('view_duration'),
+            city=data.get('city') or photog_profile.city,
+            style_ids=data.get('style_ids') or photog_profile.styles,
+            keywords=data.get('keywords'),
+            liked=data.get('liked', False)
+        )
+        db.session.add(history)
+        db.session.commit()
+        
+        # 返回更新后的偏好分析
+        user_prefs = analyze_user_preferences(current_user.id)
+        
+        return jsonify({
+            'message': 'Browse history recorded',
+            'history_id': history.id,
+            'updated_preferences': {
+                'preferred_cities': user_prefs['preferred_cities'],
+                'preferred_styles': user_prefs['preferred_styles'],
+                'total_views': user_prefs['total_views'],
+                'total_likes': user_prefs['total_likes']
+            }
+        }), 201
+    
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': f'Failed to record browse history: {str(e)}'}), 500
+
+@recommendation_bp.route('/browse-history', methods=['GET'])
+@login_required
+def get_my_browse_history():
+    """获取用户的浏览历史"""
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 20, type=int)
+    days = request.args.get('days', 30, type=int)
+    
+    cutoff_date = datetime.now() - timedelta(days=days)
+    
+    from models import BrowseHistory
+    
+    pagination = BrowseHistory.query.filter(
+        BrowseHistory.user_id == current_user.id,
+        BrowseHistory.created_at >= cutoff_date
+    ).order_by(
+        BrowseHistory.created_at.desc()
+    ).paginate(page=page, per_page=per_page, error_out=False)
+    
+    history_list = []
+    for h in pagination.items:
+        # 获取摄影师信息
+        photog_profile = PhotographerProfile.query.filter_by(user_id=h.photographer_id).first()
+        
+        history_list.append({
+            'id': h.id,
+            'photographer_id': h.photographer_id,
+            'photographer_name': photog_profile.real_name if photog_profile else None,
+            'photographer_avatar': photog_profile.avatar if photog_profile else None,
+            'view_type': h.view_type,
+            'view_duration': h.view_duration,
+            'city': h.city,
+            'liked': h.liked,
+            'created_at': h.created_at.isoformat()
+        })
+    
+    # 计算偏好摘要
+    user_prefs = analyze_user_preferences(current_user.id)
+    
+    return jsonify({
+        'history': history_list,
+        'total': pagination.total,
+        'pages': pagination.pages,
+        'current_page': page,
+        'preferences_summary': {
+            'preferred_cities': user_prefs['preferred_cities'],
+            'preferred_styles': user_prefs['preferred_styles'],
+            'total_views': user_prefs['total_views'],
+            'total_likes': user_prefs['total_likes']
+        }
+    }), 200
+
+@recommendation_bp.route('/debug/recommendation', methods=['GET'])
+@login_required
+def debug_recommendation():
+    """
+    调试接口：查看推荐逻辑详情
+    
+    仅供开发调试使用，返回推荐系统的详细分析。
+    """
+    # 获取用户信息
+    user_profile = current_user.user_profile if current_user.role == 'user' else None
+    
+    # 分析用户偏好
+    user_prefs = analyze_user_preferences(current_user.id)
+    
+    # 获取浏览历史
+    history = get_user_browse_history(current_user.id, days=60)
+    
+    # 获取协同过滤推荐
+    collaborative_pids = get_collaborative_recommendations(current_user.id, limit=20)
+    
+    # 计算前5名摄影师的详细分数
+    query = PhotographerProfile.query
+    
+    # 默认按用户城市筛选
+    if user_profile and user_profile.city:
+        query = query.filter_by(city=user_profile.city)
+    
+    photographers = query.limit(10).all()
+    
+    debug_scores = []
+    for photog_profile in photographers:
+        user = photog_profile.user
+        if not user:
+            continue
+        
+        score, breakdown = calculate_similarity_score(user, user_prefs, user_profile)
+        
+        is_collaborative = user.id in collaborative_pids
+        if is_collaborative:
+            score += 1.5
+        
+        debug_scores.append({
+            'photographer_id': user.id,
+            'photographer_name': photog_profile.real_name,
+            'city': photog_profile.city,
+            'styles': photog_profile.styles,
+            'price_per_hour': photog_profile.price_per_hour,
+            'average_rating': photog_profile.average_rating,
+            'is_verified': photog_profile.is_verified,
+            'final_score': round(score, 2),
+            'score_breakdown': breakdown,
+            'collaborative_recommendation': is_collaborative
+        })
+    
+    # 按分数排序
+    debug_scores.sort(key=lambda x: x['final_score'], reverse=True)
+    
+    return jsonify({
+        'debug_info': {
+            'user_id': current_user.id,
+            'user_role': current_user.role,
+            'user_city': user_profile.city if user_profile else None,
+        },
+        'analyzed_preferences': user_prefs,
+        'browse_history_stats': {
+            'total_history': len(history),
+            'days_analyzed': 60,
+            'cities_visited': list(set(h.city for h in history if h.city)),
+            'styles_viewed': list(set(s.strip() for h in history if h.style_ids for s in h.style_ids.split(',')))
+        },
+        'collaborative_recommendations': collaborative_pids,
+        'sample_scores': debug_scores[:10],
+        'recommendation_api': {
+            'personalized': 'GET /api/recommendation/for-you',
+            'preferences': 'GET /api/recommendation/preferences',
+            'trending': 'GET /api/recommendation/trending',
+            'record_browse': 'POST /api/recommendation/browse'
+        }
+    }), 200
